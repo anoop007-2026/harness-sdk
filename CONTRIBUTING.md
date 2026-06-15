@@ -50,7 +50,17 @@ When proposing solutions or reviewing code, we reference these principles to gui
 
 ## Development Environment
 
-This project uses [hatchling](https://hatch.pypa.io/latest/build/#hatchling) as the build backend and [hatch](https://hatch.pypa.io/latest/) for development workflow management.
+This is a monorepo containing the Python SDK, TypeScript SDK, and documentation site. Each has its own toolchain:
+
+| Area | Directory | Toolchain |
+|------|-----------|-----------|
+| Python SDK | `strands-py/` | hatch |
+| TypeScript SDK | `strands-ts/` | npm workspace |
+| Docs site | `site/` | Astro (npm) |
+
+### Python SDK
+
+The Python SDK uses [hatchling](https://hatch.pypa.io/latest/build/#hatchling) as the build backend and [hatch](https://hatch.pypa.io/latest/) for development workflow management.
 
 All `hatch` commands should be run from the `strands-py/` subdirectory (where `pyproject.toml` lives):
 
@@ -131,6 +141,47 @@ If you're using an IDE like VS Code or PyCharm, consider configuring it to use t
 For additional details on styling, please see our dedicated [Style Guide](./strands-py/docs/STYLE_GUIDE.md).
 
 
+### TypeScript SDK
+
+The TypeScript SDK uses an npm workspace rooted at the repository root.
+
+```bash
+npm ci              # install dependencies (from repo root)
+npm run build       # build
+npm test            # run unit tests
+npm run lint        # lint
+npm run type-check  # type checking
+```
+
+### Documentation Site
+
+The documentation site uses Astro with the Starlight theme.
+
+```bash
+cd site
+npm install
+npm run dev                # local dev server at http://localhost:4321/
+npm run build              # production build
+npm run typecheck          # type checking
+npm run typecheck:snippets # type check code examples
+```
+
+For docs contribution guidelines, see [site/CONTRIBUTING.md](./site/CONTRIBUTING.md).
+
+## Using AI Tools
+
+We love AI. We build with coding agents every day, and you're welcome to use them too — they're a great way to move fast and explore a codebase.
+
+That said, **you are the author of your pull request, not your agent.** Before you open a PR, make sure you understand the code well enough to explain why it works, defend the design choices, and maintain it if asked. If you couldn't walk a reviewer through it line by line, it's not ready yet.
+
+A few things that help us help you:
+
+- **Keep changes small and incremental.** A focused PR that does one thing is far easier for us to understand, guide, and merge than a large one that touches many areas. When in doubt, split it up.
+- **Open an issue first for anything significant**, so we can align on the approach before you (or your agent) invest the time.
+- **Review every line your agent generates.** Delete what you don't need, simplify what's over-engineered, and make sure tests actually exercise the behavior — not just pass.
+
+High-quality PRs get reviewed faster and are far more likely to be accepted. Taking the time to understand and trim your changes is the single best thing you can do to get them merged.
+
 ## Contributing via Pull Requests
 Contributions via pull requests are much appreciated. Before sending us a pull request, please ensure that:
 
@@ -138,7 +189,7 @@ Contributions via pull requests are much appreciated. Before sending us a pull r
 2. You check existing open, and recently merged, pull requests to make sure someone else hasn't addressed the problem already.
 3. You open an issue to discuss any significant work - we would hate for your time to be wasted.
 
-For guidance on writing effective PR descriptions, see our [PR Description Guidelines](./strands-py/docs/PR.md).
+For guidance on writing effective PR descriptions, see our PR Description Guidelines ([Python](./strands-py/docs/PR.md), [TypeScript](./dev-docs/PR.md)).
 
 To send us a pull request, please:
 
@@ -164,4 +215,4 @@ If you discover a potential security issue in this project we ask that you notif
 
 ## Licensing
 
-See the [LICENSE](./LICENSE) file for our project's licensing. We will ask you to confirm the licensing of your contribution.
+See the [LICENSE.APACHE](./LICENSE.APACHE) and [LICENSE.MIT](./LICENSE.MIT) files for our project's licensing. We will ask you to confirm the licensing of your contribution.

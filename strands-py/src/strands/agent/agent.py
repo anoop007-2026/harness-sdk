@@ -17,9 +17,11 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     TypeVar,
     Union,
     cast,
+    get_args,
 )
 
 from opentelemetry import trace as trace_api
@@ -29,6 +31,7 @@ from .. import _identifier
 from .._async import run_async
 from ..event_loop._retry import ModelRetryStrategy
 from ..event_loop.event_loop import INITIAL_DELAY, MAX_ATTEMPTS, MAX_DELAY, event_loop_cycle
+from ..experimental.checkpoint import Checkpoint, CheckpointPosition
 from ..tools._tool_helpers import generate_missing_tool_result_content
 from ..types._snapshot import (
     SNAPSHOT_SCHEMA_VERSION,
@@ -40,18 +43,22 @@ from ..types._snapshot import (
 
 if TYPE_CHECKING:
     from ..tools import ToolProvider
+from .._middleware import MiddlewareRegistry
 from ..handlers.callback_handler import PrintingCallbackHandler, null_callback_handler
 from ..hooks import (
     AfterInvocationEvent,
     AgentInitializedEvent,
     BeforeInvocationEvent,
     HookCallback,
+    HookOrder,
     HookProvider,
     HookRegistry,
     MessageAddedEvent,
 )
 from ..hooks.registry import TEvent
 from ..interrupt import _InterruptState
+from ..interventions.handler import InterventionHandler
+from ..interventions.registry import InterventionRegistry
 from ..models.bedrock import BedrockModel
 from ..models.model import Model, _ModelPlugin
 from ..plugins import Plugin
@@ -66,8 +73,8 @@ from ..tools.registry import ToolRegistry
 from ..tools.structured_output._structured_output_context import StructuredOutputContext
 from ..tools.watcher import ToolWatcher
 from ..types._events import AgentResultEvent, EventLoopStopEvent, InitEventLoopEvent, ModelStreamChunkEvent, TypedEvent
-from ..types.agent import AgentInput, ConcurrentInvocationMode
-from ..types.content import ContentBlock, Message, Messages, SystemContentBlock
+from ..types.agent import AgentInput, ConcurrentInvocationMode, Limits
+from ..types.content import ContentBlock, Message, Messages, SystemContentBlock, split_system_prompt
 from ..types.exceptions import ConcurrencyException, ContextWindowOverflowException
 from ..types.tools import AgentTool
 from ..types.traces import AttributeValue
@@ -105,6 +112,21 @@ _DEFAULT_RETRY_STRATEGY = _DefaultRetryStrategySentinel()
 _DEFAULT_AGENT_NAME = "Strands Agents"
 _DEFAULT_AGENT_ID = "default"
 
+ContextManagerStrategy = Literal["auto"]
+"""Supported values for the ``context_manager`` parameter."""
+
+_CONTEXT_MANAGER_MAX_RESULT_TOKENS = 1_500
+"""Benchmark-validated token threshold for offloading tool results."""
+
+_CONTEXT_MANAGER_PREVIEW_TOKENS = 750
+"""Benchmark-validated preview token count for offloaded results."""
+
+_CONTEXT_MANAGER_SUMMARY_RATIO = 0.3
+"""Benchmark-validated ratio of messages to summarize on overflow."""
+
+_CONTEXT_MANAGER_COMPRESSION_THRESHOLD = 0.85
+"""Benchmark-validated context window ratio that triggers proactive compression."""
+
 
 class Agent(AgentBase):
     """Core Agent implementation.
@@ -139,13 +161,16 @@ class Agent(AgentBase):
         name: str | None = None,
         description: str | None = None,
         state: AgentState | dict | None = None,
+        context_manager: ContextManagerStrategy | None = None,
         plugins: list[Plugin] | None = None,
         hooks: list[HookProvider | HookCallback] | None = None,
+        interventions: list[InterventionHandler] | None = None,
         session_manager: SessionManager | None = None,
         structured_output_prompt: str | None = None,
         tool_executor: ToolExecutor | None = None,
         retry_strategy: ModelRetryStrategy | _DefaultRetryStrategySentinel | None = _DEFAULT_RETRY_STRATEGY,
         concurrent_invocation_mode: ConcurrentInvocationMode = ConcurrentInvocationMode.THROW,
+        checkpointing: bool = False,
     ):
         """Initialize the Agent with the specified configuration.
 
@@ -191,12 +216,27 @@ class Agent(AgentBase):
                 Defaults to None.
             state: stateful information for the agent. Can be either an AgentState object, or a json serializable dict.
                 Defaults to an empty AgentState object.
+            context_manager: Context management strategy. When set to ``"auto"``, composes
+                a ContextOffloader plugin (max_result_tokens=1500, preview_tokens=750) with a
+                SummarizingConversationManager (summary_ratio=0.3, compression_threshold=0.85)
+                using benchmark-validated defaults. If ``conversation_manager`` is also provided,
+                the user's conversation manager is used instead. Defaults to None (no context management).
+
+                Note: The offloader uses in-memory storage that does not persist across process
+                restarts. For agents using ``session_manager``, provide an explicit
+                ``ContextOffloader`` with durable storage via the ``plugins`` parameter.
             plugins: List of Plugin instances to extend agent functionality.
                 Plugins are initialized with the agent instance after construction and can register hooks,
                 modify agent attributes, or perform other setup tasks.
                 Defaults to None.
             hooks: Hooks to be added to the agent hook registry. Accepts HookProvider instances
                 or plain callable hook callbacks (functions with typed event parameters).
+                Defaults to None.
+            interventions: List of InterventionHandler instances for agent control.
+                Handlers are evaluated in registration order at each lifecycle event.
+                Cheapest handlers (authorization, guardrails) should be listed first;
+                expensive ones (LLM steering) last. Deny short-circuits immediately,
+                Guide feedback accumulates across handlers.
                 Defaults to None.
             session_manager: Manager for handling agent sessions including conversation history and state.
                 If provided, enables session-based persistence and state management.
@@ -214,6 +254,13 @@ class Agent(AgentBase):
                 Set to "unsafe_reentrant" to skip lock acquisition entirely, allowing concurrent invocations.
                 Warning: "unsafe_reentrant" makes no guarantees about resulting behavior and is provided
                 only for advanced use cases where the caller understands the risks.
+            checkpointing: When True, the event loop pauses at cycle boundaries
+                (after_model, after_tools) and returns ``stop_reason="checkpoint"``
+                with a populated ``checkpoint`` field. Resume by passing the
+                checkpoint back as ``{"checkpointResume": {"checkpoint": ...}}``.
+                The SDK does not capture conversation state in the checkpoint;
+                pair with a SessionManager for cross-process state continuity.
+                Defaults to False. See :mod:`strands.experimental.checkpoint`.
 
         Raises:
             ValueError: If agent id contains path separators.
@@ -221,7 +268,7 @@ class Agent(AgentBase):
         self.model = BedrockModel() if not model else BedrockModel(model_id=model) if isinstance(model, str) else model
         self.messages = messages if messages is not None else []
         # initializing self._system_prompt for backwards compatibility
-        self._system_prompt, self._system_prompt_content = self._initialize_system_prompt(system_prompt)
+        self._system_prompt, self._system_prompt_content = split_system_prompt(system_prompt)
         self._default_structured_output_model = structured_output_model
         self._structured_output_prompt = structured_output_prompt
         self.agent_id = _identifier.validate(agent_id or _DEFAULT_AGENT_ID, _identifier.Identifier.AGENT)
@@ -239,15 +286,21 @@ class Agent(AgentBase):
         else:
             self.callback_handler = callback_handler
 
-        if self.model.stateful and conversation_manager is not None:
+        if self.model.stateful and (conversation_manager is not None or context_manager is not None):
             raise ValueError(
-                "conversation_manager cannot be used with a stateful model. "
+                "context_manager and conversation_manager cannot be used with a stateful model. "
                 "The model manages conversation state server-side."
             )
+
+        resolved_conversation_manager, resolved_plugins = self._resolve_context_manager(
+            context_manager, conversation_manager, plugins
+        )
 
         self.conversation_manager: ConversationManager
         if self.model.stateful:
             self.conversation_manager = NullConversationManager()
+        elif resolved_conversation_manager:
+            self.conversation_manager = resolved_conversation_manager
         elif conversation_manager:
             self.conversation_manager = conversation_manager
         else:
@@ -300,9 +353,17 @@ class Agent(AgentBase):
 
         self.hooks = HookRegistry()
 
+        self._middleware_registry = MiddlewareRegistry()
+
         self._plugin_registry = _PluginRegistry(self)
 
         self._interrupt_state = _InterruptState()
+
+        # Checkpointing: pause at cycle boundaries when enabled.
+        self._checkpointing: bool = checkpointing
+        self._checkpoint: Checkpoint | None = None
+        self._checkpoint_cycle_index: int = 0
+        self._checkpoint_resume_position: CheckpointPosition | None = None
 
         # Runtime state for model providers (e.g., server-side response ids)
         self._model_state: dict[str, Any] = {}
@@ -359,14 +420,77 @@ class Agent(AgentBase):
                         f"Invalid hook: {hook!r}. Must be a HookProvider instance or a callable hook callback."
                     )
 
+        # Register intervention handlers
+        self._intervention_registry = InterventionRegistry(interventions or [], self.hooks)
+
         # Register built-in plugins
         self._plugin_registry.add_and_init(_ModelPlugin())
 
-        if plugins:
-            for plugin in plugins:
+        plugins_to_register = resolved_plugins if resolved_plugins is not None else plugins
+        if plugins_to_register:
+            for plugin in plugins_to_register:
                 self._plugin_registry.add_and_init(plugin)
 
         self.hooks.invoke_callbacks(AgentInitializedEvent(agent=self))
+
+    @staticmethod
+    def _resolve_context_manager(
+        context_manager: "ContextManagerStrategy | None",
+        conversation_manager: ConversationManager | None,
+        plugins: list[Plugin] | None,
+    ) -> tuple[ConversationManager | None, list[Plugin] | None]:
+        """Resolve context_manager facade into concrete conversation_manager and plugins.
+
+        When context_manager is None, returns (None, None) and no resolution occurs.
+        When "auto", constructs a SummarizingConversationManager and ContextOffloader
+        with benchmark-validated defaults, unless the user already provided those.
+
+        Args:
+            context_manager: The facade value ("auto" or None).
+            conversation_manager: User-provided conversation manager, takes precedence if set.
+            plugins: User-provided plugin list; offloader is appended if not already present.
+
+        Returns:
+            Tuple of (resolved conversation manager, resolved plugins list).
+            Both are None when context_manager is None.
+
+        Raises:
+            ValueError: If context_manager is not a supported value.
+        """
+        if context_manager is None:
+            return None, None
+
+        supported = get_args(ContextManagerStrategy)
+        if context_manager not in supported:
+            raise ValueError(
+                f"Unsupported context_manager value: {context_manager!r}. Supported values: {supported}"
+            )
+
+        from ..vended_plugins.context_offloader import ContextOffloader, InMemoryStorage
+        from .conversation_manager import SummarizingConversationManager
+
+        resolved_plugins = list(plugins) if plugins else []
+
+        has_offloader = any(
+            isinstance(p, ContextOffloader) for p in resolved_plugins
+        )
+        if not has_offloader:
+            offloader = ContextOffloader(
+                storage=InMemoryStorage(),
+                max_result_tokens=_CONTEXT_MANAGER_MAX_RESULT_TOKENS,
+                preview_tokens=_CONTEXT_MANAGER_PREVIEW_TOKENS,
+            )
+            resolved_plugins.append(offloader)
+
+        if conversation_manager is not None:
+            resolved_conversation_manager = conversation_manager
+        else:
+            resolved_conversation_manager = SummarizingConversationManager(
+                summary_ratio=_CONTEXT_MANAGER_SUMMARY_RATIO,
+                proactive_compression={"compression_threshold": _CONTEXT_MANAGER_COMPRESSION_THRESHOLD},
+            )
+
+        return resolved_conversation_manager, resolved_plugins
 
     def cancel(self) -> None:
         """Cancel the currently running agent invocation.
@@ -374,7 +498,7 @@ class Agent(AgentBase):
         This method is thread-safe and can be called from any context
         (e.g., another thread, web request handler, background task).
 
-        The agent will stop gracefully at the next checkpoint:
+        The agent will stop gracefully at the next cancellation-safe point:
         - During model response streaming
         - Before tool execution
 
@@ -426,7 +550,7 @@ class Agent(AgentBase):
                   - list[SystemContentBlock]: Content blocks with features like caching
                   - None: Clear the system prompt
         """
-        self._system_prompt, self._system_prompt_content = self._initialize_system_prompt(value)
+        self._system_prompt, self._system_prompt_content = split_system_prompt(value)
 
     @property
     def system_prompt_content(self) -> list[SystemContentBlock] | None:
@@ -472,6 +596,7 @@ class Agent(AgentBase):
         invocation_state: dict[str, Any] | None = None,
         structured_output_model: type[BaseModel] | None = None,
         structured_output_prompt: str | None = None,
+        limits: Limits | None = None,
         **kwargs: Any,
     ) -> AgentResult:
         """Process a natural language prompt through the agent's event loop.
@@ -491,6 +616,12 @@ class Agent(AgentBase):
             invocation_state: Additional parameters to pass through the event loop.
             structured_output_model: Pydantic model type(s) for structured output (overrides agent default).
             structured_output_prompt: Custom prompt for forcing structured output (overrides agent default).
+            limits: Per-invocation budget caps (turns / output_tokens / total_tokens).
+                See :class:`~strands.types.agent.Limits`. When a cap is reached, the loop
+                terminates gracefully at the next turn boundary with a corresponding
+                ``stop_reason`` (e.g. ``"limit_turns"``); no exception is raised. Token
+                caps are soft — a single oversized model response can overshoot the budget
+                by one turn, since checks run at turn boundaries, not within a model call.
             **kwargs: Additional parameters to pass through the event loop.[Deprecating]
 
         Returns:
@@ -508,6 +639,7 @@ class Agent(AgentBase):
                 invocation_state=invocation_state,
                 structured_output_model=structured_output_model,
                 structured_output_prompt=structured_output_prompt,
+                limits=limits,
                 **kwargs,
             )
         )
@@ -519,6 +651,7 @@ class Agent(AgentBase):
         invocation_state: dict[str, Any] | None = None,
         structured_output_model: type[BaseModel] | None = None,
         structured_output_prompt: str | None = None,
+        limits: Limits | None = None,
         **kwargs: Any,
     ) -> AgentResult:
         """Process a natural language prompt through the agent's event loop.
@@ -538,6 +671,12 @@ class Agent(AgentBase):
             invocation_state: Additional parameters to pass through the event loop.
             structured_output_model: Pydantic model type(s) for structured output (overrides agent default).
             structured_output_prompt: Custom prompt for forcing structured output (overrides agent default).
+            limits: Per-invocation budget caps (turns / output_tokens / total_tokens).
+                See :class:`~strands.types.agent.Limits`. When a cap is reached, the loop
+                terminates gracefully at the next turn boundary with a corresponding
+                ``stop_reason`` (e.g. ``"limit_turns"``); no exception is raised. Token
+                caps are soft — a single oversized model response can overshoot the budget
+                by one turn, since checks run at turn boundaries, not within a model call.
             **kwargs: Additional parameters to pass through the event loop.[Deprecating]
 
         Returns:
@@ -553,6 +692,7 @@ class Agent(AgentBase):
             invocation_state=invocation_state,
             structured_output_model=structured_output_model,
             structured_output_prompt=structured_output_prompt,
+            limits=limits,
             **kwargs,
         )
         async for event in events:
@@ -709,7 +849,11 @@ class Agent(AgentBase):
         self.tool_registry.cleanup()
 
     def add_hook(
-        self, callback: HookCallback[TEvent], event_type: type[TEvent] | list[type[TEvent]] | None = None
+        self,
+        callback: HookCallback[TEvent],
+        event_type: type[TEvent] | list[type[TEvent]] | None = None,
+        *,
+        order: float = HookOrder.DEFAULT,
     ) -> None:
         """Register a callback function for a specific event type.
 
@@ -729,6 +873,8 @@ class Agent(AgentBase):
                 Can be a single type, a list of types, or None to infer from
                 the callback's first parameter type hint. If a list is provided,
                 the callback is registered for each type in the list.
+            order: Execution priority. Lower values execute first.
+                Use HookOrder.SDK_FIRST (-100), HookOrder.DEFAULT (0), or HookOrder.SDK_LAST (100).
 
         Raises:
             ValueError: If event_type is not provided and cannot be inferred from
@@ -760,7 +906,7 @@ class Agent(AgentBase):
         Docs:
             https://strandsagents.com/latest/documentation/docs/user-guide/concepts/agents/hooks/
         """
-        self.hooks.add_callback(event_type, callback)
+        self.hooks.add_callback(event_type, callback, order=order)
 
     def __del__(self) -> None:
         """Clean up resources when agent is garbage collected."""
@@ -776,6 +922,7 @@ class Agent(AgentBase):
         invocation_state: dict[str, Any] | None = None,
         structured_output_model: type[BaseModel] | None = None,
         structured_output_prompt: str | None = None,
+        limits: Limits | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Process a natural language prompt and yield events as an async iterator.
@@ -795,6 +942,12 @@ class Agent(AgentBase):
             invocation_state: Additional parameters to pass through the event loop.
             structured_output_model: Pydantic model type(s) for structured output (overrides agent default).
             structured_output_prompt: Custom prompt for forcing structured output (overrides agent default).
+            limits: Per-invocation budget caps (turns / output_tokens / total_tokens).
+                See :class:`~strands.types.agent.Limits`. When a cap is reached, the loop
+                terminates gracefully at the next turn boundary with a corresponding
+                ``stop_reason`` (e.g. ``"limit_turns"``); no exception is raised. Token
+                caps are soft — a single oversized model response can overshoot the budget
+                by one turn, since checks run at turn boundaries, not within a model call.
             **kwargs: Additional parameters to pass to the event loop.[Deprecating]
 
         Yields:
@@ -808,6 +961,7 @@ class Agent(AgentBase):
 
         Raises:
             ConcurrencyException: If another invocation is already in progress on this agent instance.
+            TypeError: If a value in ``limits`` is not a positive integer.
             Exception: Any exceptions from the agent invocation will be propagated to the caller.
 
         Example:
@@ -817,6 +971,7 @@ class Agent(AgentBase):
                     yield event["data"]
             ```
         """
+        self._validate_limits(limits)
         # Conditionally acquire lock based on concurrent_invocation_mode
         # Using threading.Lock instead of asyncio.Lock because run_async() creates
         # separate event loops in different threads
@@ -831,6 +986,12 @@ class Agent(AgentBase):
             self._interrupt_state.resume(prompt)
 
             self.event_loop_metrics.reset_usage_metrics()
+
+            # Reset invocation-scoped checkpoint state. On resume, the event loop's
+            # priming step re-derives the cycle index from the resumed checkpoint,
+            # so this reset only affects the fresh-prompt path.
+            self._checkpoint_cycle_index = 0
+            self._checkpoint_resume_position = None
 
             merged_state = {}
             if kwargs:
@@ -853,7 +1014,9 @@ class Agent(AgentBase):
 
             with trace_api.use_span(self.trace_span):
                 try:
-                    events = self._run_loop(messages, merged_state, structured_output_model, structured_output_prompt)
+                    events = self._run_loop(
+                        messages, merged_state, structured_output_model, structured_output_prompt, limits
+                    )
 
                     async for event in events:
                         event.prepare(invocation_state=merged_state)
@@ -886,6 +1049,7 @@ class Agent(AgentBase):
         invocation_state: dict[str, Any],
         structured_output_model: type[BaseModel] | None = None,
         structured_output_prompt: str | None = None,
+        limits: Limits | None = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         """Execute the agent's event loop with the given message and parameters.
 
@@ -894,6 +1058,7 @@ class Agent(AgentBase):
             invocation_state: Additional parameters to pass to the event loop.
             structured_output_model: Optional Pydantic model type for structured output.
             structured_output_prompt: Optional custom prompt for forcing structured output.
+            limits: Optional per-invocation budget caps. See :class:`~strands.types.agent.Limits`.
 
         Yields:
             Events from the event loop cycle.
@@ -904,6 +1069,23 @@ class Agent(AgentBase):
             before_invocation_event, _interrupts = await self.hooks.invoke_callbacks_async(
                 BeforeInvocationEvent(agent=self, invocation_state=invocation_state, messages=current_messages)
             )
+
+            if before_invocation_event.cancel:
+                cancel_text = (
+                    before_invocation_event.cancel
+                    if isinstance(before_invocation_event.cancel, str)
+                    else "invocation denied by hook"
+                )
+                cancel_message: Message = {"role": "assistant", "content": [{"text": cancel_text}]}
+                await self._append_messages(cancel_message)
+                yield EventLoopStopEvent(
+                    "end_turn", cancel_message, self.event_loop_metrics, invocation_state.get("request_state", {})
+                )
+                await self.hooks.invoke_callbacks_async(
+                    AfterInvocationEvent(agent=self, invocation_state=invocation_state)
+                )
+                return
+
             current_messages = (
                 before_invocation_event.messages if before_invocation_event.messages is not None else current_messages
             )
@@ -920,7 +1102,7 @@ class Agent(AgentBase):
                 )
 
                 # Execute the event loop cycle with retry logic for context limits
-                events = self._execute_event_loop_cycle(invocation_state, structured_output_context)
+                events = self._execute_event_loop_cycle(invocation_state, structured_output_context, limits)
                 async for event in events:
                     # Signal from the model provider that the message sent by the user should be redacted,
                     # likely due to a guardrail.
@@ -960,7 +1142,10 @@ class Agent(AgentBase):
                 current_messages = None
 
     async def _execute_event_loop_cycle(
-        self, invocation_state: dict[str, Any], structured_output_context: StructuredOutputContext | None = None
+        self,
+        invocation_state: dict[str, Any],
+        structured_output_context: StructuredOutputContext | None = None,
+        limits: Limits | None = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         """Execute the event loop cycle with retry logic for context window limits.
 
@@ -971,6 +1156,7 @@ class Agent(AgentBase):
         Args:
             invocation_state: Additional parameters to pass to the event loop.
             structured_output_context: Optional structured output context for this invocation.
+            limits: Optional per-invocation budget caps. See :class:`~strands.types.agent.Limits`.
 
         Yields:
             Events of the loop cycle.
@@ -986,6 +1172,7 @@ class Agent(AgentBase):
                 agent=self,
                 invocation_state=invocation_state,
                 structured_output_context=structured_output_context,
+                limits=limits,
             )
             async for event in events:
                 yield event
@@ -998,7 +1185,7 @@ class Agent(AgentBase):
             if self._session_manager:
                 self._session_manager.sync_agent(self)
 
-            events = self._execute_event_loop_cycle(invocation_state, structured_output_context)
+            events = self._execute_event_loop_cycle(invocation_state, structured_output_context, limits)
             async for event in events:
                 yield event
 
@@ -1006,8 +1193,34 @@ class Agent(AgentBase):
             if structured_output_context:
                 structured_output_context.cleanup(self.tool_registry)
 
+    def _try_consume_checkpoint_resume(self, prompt: Any) -> bool:
+        """Consume a ``checkpointResume`` prompt block, returning True if found.
+
+        The block is a dict of the form ``{"checkpointResume": {"checkpoint": ...}}``.
+        A missing ``checkpoint`` key raises ``KeyError``; ``checkpointing=False``
+        raises ``ValueError``; a schema mismatch raises ``CheckpointException``.
+        """
+        if not (isinstance(prompt, dict) and "checkpointResume" in prompt):
+            return False
+
+        if not self._checkpointing:
+            raise ValueError(
+                "Received checkpointResume block but agent was created with checkpointing=False. "
+                "Pass checkpointing=True when constructing the Agent."
+            )
+
+        payload = prompt["checkpointResume"]
+        if not isinstance(payload, dict) or "checkpoint" not in payload:
+            raise KeyError("checkpoint | missing required key in checkpointResume block")
+
+        self._checkpoint = Checkpoint.from_dict(payload["checkpoint"])
+        return True
+
     async def _convert_prompt_to_messages(self, prompt: AgentInput) -> Messages:
         if self._interrupt_state.activated:
+            return []
+
+        if self._try_consume_checkpoint_resume(prompt):
             return []
 
         messages: Messages | None = None
@@ -1093,29 +1306,29 @@ class Agent(AgentBase):
 
             self.tracer.end_agent_span(**trace_attributes)
 
-    def _initialize_system_prompt(
-        self, system_prompt: str | list[SystemContentBlock] | None
-    ) -> tuple[str | None, list[SystemContentBlock] | None]:
-        """Initialize system prompt fields from constructor input.
+    @staticmethod
+    def _validate_limits(limits: Limits | None) -> None:
+        """Validate per-invocation budget caps before any model work begins.
 
-        Maintains backwards compatibility by keeping system_prompt as str when string input
-        provided, avoiding breaking existing consumers.
+        Each cap, when set, must be a positive ``int``. Booleans are rejected because
+        ``bool`` is a subclass of ``int`` in Python and ``True``/``False`` would
+        otherwise pass through as ``1``/``0``, silently no-op'ing or tripping
+        immediately.
 
-        Maps system_prompt input to both string and content block representations:
-        - If string: system_prompt=string, _system_prompt_content=[{text: string}]
-        - If list with text elements: system_prompt=concatenated_text, _system_prompt_content=list
-        - If list without text elements: system_prompt=None, _system_prompt_content=list
-        - If None: system_prompt=None, _system_prompt_content=None
+        Args:
+            limits: The caps to validate, or ``None`` to skip.
+
+        Raises:
+            TypeError: If any value is not a positive int.
         """
-        if isinstance(system_prompt, str):
-            return system_prompt, [{"text": system_prompt}]
-        elif isinstance(system_prompt, list):
-            # Concatenate all text elements for backwards compatibility, None if no text found
-            text_parts = [block["text"] for block in system_prompt if "text" in block]
-            system_prompt_str = "\n".join(text_parts) if text_parts else None
-            return system_prompt_str, system_prompt
-        else:
-            return None, None
+        if not limits:
+            return
+        for key in ("turns", "output_tokens", "total_tokens"):
+            if key not in limits:
+                continue
+            value = limits[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise TypeError(f"limits[{key!r}] must be a positive int, got {value!r}")
 
     async def _append_messages(self, *messages: Message) -> None:
         """Appends messages to history and invoke the callbacks for the MessageAddedEvent."""
@@ -1161,6 +1374,8 @@ class Agent(AgentBase):
             # Store the content-block representation so round-trips preserve caching hints and
             # other block-level metadata.
             data["system_prompt"] = copy.deepcopy(self._system_prompt_content)
+        if "model_state" in fields:
+            data["model_state"] = copy.deepcopy(self._model_state)
 
         return Snapshot(
             scope="agent",
@@ -1194,6 +1409,8 @@ class Agent(AgentBase):
             self._interrupt_state = _InterruptState.from_dict(data["interrupt_state"])
         if "system_prompt" in data:
             self.system_prompt = copy.deepcopy(data["system_prompt"])
+        if "model_state" in data:
+            self._model_state = copy.deepcopy(data["model_state"])
 
     def _redact_user_content(self, content: list[ContentBlock], redact_message: str) -> list[ContentBlock]:
         """Redact user content preserving toolResult blocks.

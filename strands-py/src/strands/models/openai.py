@@ -241,7 +241,7 @@ class OpenAIModel(Model):
         # (image/document) content.  When all content is text, join into a
         # single string for broad compatibility with OpenAI-compatible
         # endpoints (e.g., Kimi K2.5, vLLM, Ollama).
-        # See https://github.com/strands-agents/sdk-python/issues/1696
+        # See https://github.com/strands-agents/harness-sdk/issues/1696
         merged: list[dict[str, Any]] = []
         has_non_text = False
         for content_block in contents:
@@ -379,7 +379,7 @@ class OpenAIModel(Model):
         if system_prompt and system_prompt_content is None:
             system_prompt_content = [{"text": system_prompt}]
 
-        # TODO: Handle caching blocks https://github.com/strands-agents/sdk-python/issues/1140
+        # TODO: Handle caching blocks https://github.com/strands-agents/harness-sdk/issues/1140
         return [
             {"role": "system", "content": content["text"]}
             for content in system_prompt_content or []
@@ -700,7 +700,11 @@ class OpenAIModel(Model):
                     continue
                 choice = event.choices[0]
 
-                if hasattr(choice.delta, "reasoning_content") and choice.delta.reasoning_content:
+                reasoning_content = getattr(choice.delta, "reasoning_content", None)
+                if not isinstance(reasoning_content, str) or not reasoning_content:
+                    reasoning_content = getattr(choice.delta, "reasoning", None)
+
+                if isinstance(reasoning_content, str) and reasoning_content:
                     chunks, data_type = self._stream_switch_content("reasoning_content", data_type)
                     for chunk in chunks:
                         yield chunk
@@ -708,7 +712,7 @@ class OpenAIModel(Model):
                         {
                             "chunk_type": "content_delta",
                             "data_type": data_type,
-                            "data": choice.delta.reasoning_content,
+                            "data": reasoning_content,
                         }
                     )
 
