@@ -29,6 +29,7 @@ from ..types.exceptions import (
     ModelThrottledException,
     ProviderTokenCountError,
 )
+from ..types.media import VIDEO_FORMAT_ALIASES
 from ..types.streaming import CitationsDelta, StreamEvent
 from ..types.tools import ToolChoice, ToolSpec
 from ._defaults import resolve_config_metadata
@@ -710,7 +711,10 @@ class BedrockModel(Model):
                     return None
             elif "bytes" in source:
                 formatted_video_source = {"bytes": source["bytes"]}
-            result = {"format": video["format"], "source": formatted_video_source}
+            result = {
+                "format": VIDEO_FORMAT_ALIASES.get(video["format"], video["format"]),
+                "source": formatted_video_source,
+            }
             return {"video": result}
 
         # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CitationsContentBlock.html

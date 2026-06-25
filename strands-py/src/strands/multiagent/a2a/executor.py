@@ -33,6 +33,7 @@ from ...session.session_manager import SessionManager
 from ...types._snapshot import Snapshot
 from ...types.content import ContentBlock
 from ...types.media import (
+    VIDEO_FORMAT_ALIASES,
     DocumentContent,
     DocumentSource,
     ImageContent,
@@ -78,8 +79,9 @@ class StrandsA2AExecutor(AgentExecutor):
     # Default formats for each file type when MIME type is unavailable or unrecognized
     DEFAULT_FORMATS = {"document": "txt", "image": "png", "video": "mp4", "unknown": "txt"}
 
-    # Handle special cases where format differs from extension
-    FORMAT_MAPPINGS = {"jpg": "jpeg", "htm": "html", "3gp": "three_gp", "3gpp": "three_gp", "3g2": "three_gp"}
+    # Handle special cases where format differs from extension.
+    # Video aliases are sourced from `types.media.VIDEO_FORMAT_ALIASES` so Bedrock and A2A stay in sync.
+    FORMAT_MAPPINGS = {"jpg": "jpeg", "htm": "html", **VIDEO_FORMAT_ALIASES}
 
     # Cap on concurrently tracked A2A contexts. Beyond this, the least-recently-used context is
     # evicted to bound memory in long-running servers.
