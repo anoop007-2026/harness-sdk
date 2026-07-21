@@ -25,7 +25,7 @@ import {
 } from '../types/messages.js'
 import { deepCopy } from '../types/json.js'
 import type { JSONValue } from '../types/json.js'
-import { McpClient } from '../mcp.js'
+import { McpClient } from '../mcp/index.js'
 import { isValidToolName, type Tool, type ToolContext } from '../tools/tool.js'
 import type { ToolChoice, ToolSpec } from '../tools/types.js'
 import { cloneSystemPrompt, systemPromptFromData } from '../types/messages.js'
@@ -48,7 +48,7 @@ import { SummarizingConversationManager } from '../conversation-manager/summariz
 import { NullConversationManager } from '../conversation-manager/null-conversation-manager.js'
 import { ConversationManager } from '../conversation-manager/conversation-manager.js'
 import { ContextOffloader } from '../vended-plugins/context-offloader/plugin.js'
-import { InMemoryStorage } from '../vended-plugins/context-offloader/storage.js'
+import { InMemoryStorage } from '../storage/in-memory-storage.js'
 import { HookRegistryImplementation } from '../hooks/registry.js'
 import { MiddlewareRegistry, InvokeModelStage, ExecuteToolStage, AgentStreamStage } from '../middleware/index.js'
 import type {
@@ -104,14 +104,15 @@ import { MemoryManager } from '../memory/memory-manager.js'
 import type { MemoryManagerConfig } from '../memory/index.js'
 import { SessionManager } from '../session/session-manager.js'
 import { Tracer } from '../telemetry/tracer.js'
-import { Meter } from '../telemetry/meter.js'
+import { AgentMetrics, Meter } from '../telemetry/meter.js'
 import type { AttributeValue } from '@opentelemetry/api'
 import { logger } from '../logging/logger.js'
-import { CancelledError } from '../errors.js'
+import { CancelledError, CheckpointError } from '../errors.js'
 import { DefaultModelRetryStrategy } from '../retry/default-model-retry-strategy.js'
 import type { RetryStrategy } from '../retry/retry-strategy.js'
 import { warnOnDuplicateRetryStrategyTypes } from '../retry/retry-strategy.js'
 import { Interrupt, InterruptError, InterruptState, interruptFromAgent } from '../interrupt.js'
+import { Checkpoint, type CheckpointPosition, type CheckpointResumeContent } from '../experimental/checkpoint.js'
 import type { InterruptParams } from '../types/interrupt.js'
 import { isInterruptResponseContent, type InterruptResponseContent } from '../types/interrupt.js'
 import { takeSnapshot as takeSnapshotInternal, loadSnapshot as loadSnapshotInternal } from './snapshot.js'
@@ -119,6 +120,12 @@ import type { TakeSnapshotOptions } from './snapshot.js'
 import type { Snapshot } from '../types/snapshot.js'
 import type { Sandbox } from '../sandbox/base.js'
 import { defaultSandbox } from '../sandbox/default.js'
+import {
+  summarizeContextTool,
+  truncateContextTool,
+  pinContextTool,
+  createTokenUsageMiddleware,
+} from '../context-manager/modes/agentic/agentic-context.js'
 
 /**
  * Recursive type definition for nested tool arrays.
@@ -148,10 +155,13 @@ export type ToolExecutorStrategy = 'sequential' | 'concurrent'
 /**
  * Supported values for the `contextManager` parameter.
  */
-export type ContextManagerStrategy = 'auto'
+export const CONTEXT_MANAGER_STRATEGIES = ['auto', 'agentic'] as const
+export type ContextManagerStrategy = (typeof CONTEXT_MANAGER_STRATEGIES)[number]
 
 /** Benchmark-validated token threshold for offloading tool results. */
 const CONTEXT_MANAGER_MAX_RESULT_TOKENS = 1_500
+/** Higher offload threshold for agentic mode — the model manages its own context, so we preserve more inline. */
+const AGENTIC_CONTEXT_MANAGER_MAX_RESULT_TOKENS = 8_000
 /** Benchmark-validated preview token count for offloaded results. */
 const CONTEXT_MANAGER_PREVIEW_TOKENS = 750
 /** Benchmark-validated ratio of messages to summarize on overflow. */
@@ -217,11 +227,13 @@ export type AgentConfig = {
    */
   conversationManager?: ConversationManager
   /**
-   * Context management strategy. When set to `"auto"`, composes a ContextOffloader
-   * plugin (maxResultTokens=1500, previewTokens=750) with a SummarizingConversationManager
-   * (summaryRatio=0.3, compressionThreshold=0.85) using benchmark-validated defaults.
+   * Context management strategy.
+   *
+   * - `"auto"`: SummarizingConversationManager with proactive compression + ContextOffloader.
+   * - `"agentic"`: Lets the model drive context management via injected tools.
+   *
    * If `conversationManager` is also provided, the user's conversation manager is used instead.
-   * Defaults to undefined (no context management).
+   * Defaults to undefined (SlidingWindowConversationManager, no offloader).
    *
    * @remarks The offloader uses in-memory storage that does not persist across process
    * restarts. For agents using `sessionManager`, provide an explicit `ContextOffloader`
@@ -285,6 +297,19 @@ export type AgentConfig = {
    */
   toolExecutor?: ToolExecutorStrategy
   /**
+   * When `true`, the agent loop pauses at cycle boundaries (`afterModel`,
+   * `afterTools`) and returns `stopReason: 'checkpoint'` with a populated
+   * `checkpoint` field. Resume by passing the checkpoint back as
+   * `{ checkpointResume: { checkpoint: ... } }`.
+   *
+   * The SDK does not capture conversation state in the checkpoint; pair with a
+   * `SessionManager` for cross-process state continuity. Defaults to `false`.
+   * See the experimental checkpoint module.
+   *
+   * @experimental
+   */
+  checkpointing?: boolean
+  /**
    * Execution environment for running commands, code, and file operations.
    * When provided, sandbox-aware tools route operations through it.
    *
@@ -304,15 +329,21 @@ export type AgentConfig = {
  * Resolve the contextManager facade into a concrete ConversationManager.
  *
  * When contextManager is undefined, falls back to the default SlidingWindowConversationManager.
- * When "auto", uses SummarizingConversationManager with benchmark-validated defaults,
- * unless the user already provided a conversationManager.
+ * When "auto", uses SummarizingConversationManager with proactive compression.
+ * When "agentic", uses SummarizingConversationManager without proactive compression
+ * (the agent manages its context via tools; the context manager is only a reactive safety net).
  */
 function resolveConversationManager(
   contextManager: ContextManagerStrategy | undefined,
   conversationManager: ConversationManager | undefined
 ): ConversationManager {
-  if (contextManager !== undefined && contextManager !== 'auto') {
-    throw new Error(`Unsupported contextManager value: "${contextManager}". Supported values: "auto"`)
+  if (contextManager === 'agentic') {
+    return (
+      conversationManager ??
+      new SummarizingConversationManager({
+        summaryRatio: CONTEXT_MANAGER_SUMMARY_RATIO,
+      })
+    )
   }
   if (contextManager === 'auto') {
     return (
@@ -321,6 +352,11 @@ function resolveConversationManager(
         summaryRatio: CONTEXT_MANAGER_SUMMARY_RATIO,
         proactiveCompression: { compressionThreshold: CONTEXT_MANAGER_COMPRESSION_THRESHOLD },
       })
+    )
+  }
+  if (contextManager !== undefined) {
+    throw new Error(
+      `Unsupported contextManager value: "${contextManager}". Supported values: ${CONTEXT_MANAGER_STRATEGIES.map((s) => `"${s}"`).join(', ')}`
     )
   }
   return conversationManager ?? new SlidingWindowConversationManager({ windowSize: 40 })
@@ -458,6 +494,8 @@ export class Agent implements LocalAgent, InvokableAgent {
   _interruptState: InterruptState
   /** Strategy for executing tool calls from a single assistant turn. */
   private readonly _toolExecutor: ToolExecutorStrategy
+  /** When true, the agent loop pauses at cycle boundaries for durable execution. */
+  private readonly _checkpointing: boolean
   /** Direct tool caller — created via {@link ToolCaller.create} factory. */
   private readonly _toolCaller: ToolCallerProxy
 
@@ -501,6 +539,9 @@ export class Agent implements LocalAgent, InvokableAgent {
     }
 
     const { tools, mcpClients } = flattenTools(config?.tools ?? [])
+    if (config?.contextManager === 'agentic') {
+      tools.push(summarizeContextTool, truncateContextTool, pinContextTool)
+    }
     this._toolRegistry = new ToolRegistry(tools)
     this._mcpClients = mcpClients
 
@@ -511,6 +552,10 @@ export class Agent implements LocalAgent, InvokableAgent {
 
     // Initialize middleware registry
     this._middlewareRegistry = new MiddlewareRegistry()
+
+    if (config?.contextManager === 'agentic') {
+      this._middlewareRegistry.addInput(InvokeModelStage.Input, createTokenUsageMiddleware(this.model))
+    }
 
     // `undefined` (omitted) → install the default; `null`/`[]` → explicit opt-out.
     const retryStrategies: RetryStrategy[] =
@@ -537,11 +582,14 @@ export class Agent implements LocalAgent, InvokableAgent {
       this._conversationManager,
       ...retryStrategies,
       ...(config?.plugins ?? []),
-      ...(config?.contextManager === 'auto' && !hasOffloader
+      ...((config?.contextManager === 'auto' || config?.contextManager === 'agentic') && !hasOffloader
         ? [
             new ContextOffloader({
               storage: new InMemoryStorage(),
-              maxResultTokens: CONTEXT_MANAGER_MAX_RESULT_TOKENS,
+              maxResultTokens:
+                config?.contextManager === 'agentic'
+                  ? AGENTIC_CONTEXT_MANAGER_MAX_RESULT_TOKENS
+                  : CONTEXT_MANAGER_MAX_RESULT_TOKENS,
               previewTokens: CONTEXT_MANAGER_PREVIEW_TOKENS,
             }),
           ]
@@ -574,6 +622,7 @@ export class Agent implements LocalAgent, InvokableAgent {
     this._interruptState = new InterruptState()
 
     this._toolExecutor = config?.toolExecutor ?? 'concurrent'
+    this._checkpointing = config?.checkpointing ?? false
     // Pass a private helper into ToolCaller so message append + hook firing
     // remains an internal concern of Agent (not exposed as a public method).
     this._toolCaller = ToolCaller.create(this, (message, invocationState) =>
@@ -684,9 +733,7 @@ export class Agent implements LocalAgent, InvokableAgent {
       | MiddlewareWrapPhase<TContext, TResult, TEvent>
       | MiddlewareOutputPhase<TContext, TResult, TEvent>,
     handler:
-      | MiddlewareHandler<TContext, TResult, TEvent>
-      | MiddlewareInputHandler<TContext>
-      | MiddlewareOutputHandler<TResult>
+      MiddlewareHandler<TContext, TResult, TEvent> | MiddlewareInputHandler<TContext> | MiddlewareOutputHandler<TResult>
   ): () => void {
     if ('_phase' in stageOrPhase) {
       const phase = stageOrPhase as { _phase: MiddlewarePhaseKind; _stage: MiddlewareStage<TContext, TResult, TEvent> }
@@ -738,23 +785,16 @@ export class Agent implements LocalAgent, InvokableAgent {
       })
     )
 
-    // Register tools vended by an explicitly-configured sandbox, applying the sandbox's
-    // toolPrefix to names (like MCP's prefix for server-vended tools).
+    // Register tools vended by the sandbox. The host default vends nothing. A tool
+    // is skipped if the user already registered one with that name.
     if (this._sandbox) {
-      const prefix = this._sandbox.toolPrefix
-      for (const tool of this._sandbox.getTools()) {
-        const prefixed = prefix
-          ? Object.create(tool, {
-              name: { value: `${prefix}_${tool.name}` },
-              toolSpec: { value: { ...tool.toolSpec, name: `${prefix}_${tool.name}` } },
-            })
-          : tool
-        if (this._toolRegistry.get(prefixed.name)) {
+      for (const sandboxTool of this._sandbox.getTools()) {
+        if (this._toolRegistry.get(sandboxTool.name)) {
           logger.debug(
-            `tool_name=<${prefixed.name}> | sandbox-vended tool skipped, user has already registered tool with this name`
+            `tool_name=<${sandboxTool.name}> | sandbox-vended tool skipped, user already registered a tool with this name`
           )
         } else {
-          this._toolRegistry.add(prefixed)
+          this._toolRegistry.add(sandboxTool)
         }
       }
     }
@@ -869,6 +909,13 @@ export class Agent implements LocalAgent, InvokableAgent {
   }
 
   /**
+   * Read-only snapshot of accumulated agent metrics (cycles, token usage, tool stats).
+   */
+  get metrics(): AgentMetrics {
+    return this._meter.metrics
+  }
+
+  /**
    * Whether the agent is currently processing an invocation.
    */
   get isInvoking(): boolean {
@@ -909,7 +956,7 @@ export class Agent implements LocalAgent, InvokableAgent {
   /**
    * Cancels the current agent invocation cooperatively.
    *
-   * The agent will stop at the next cancellation checkpoint:
+   * The agent will stop at the next cancellation-safe point:
    * - During model response streaming
    * - Before tool execution
    * - Between sequential tool executions
@@ -1338,6 +1385,22 @@ export class Agent implements LocalAgent, InvokableAgent {
 
     this._validateLimits(options)
 
+    // Checkpoint resume: consume a { checkpointResume: { checkpoint } } arg.
+    // On resume we append no new input and re-derive the cycle position from the
+    // checkpoint. `cycleIndex` and `resumePosition` are loop-local, so a stale
+    // position never leaks from a prior invocation.
+    const resumeCheckpoint = this._extractCheckpointResume(args)
+    let cycleIndex = 0
+    let resumePosition: CheckpointPosition | undefined
+    if (resumeCheckpoint) {
+      // afterTools means the cycle finished; the next afterModel checkpoint
+      // belongs to the following cycle.
+      cycleIndex =
+        resumeCheckpoint.position === 'afterTools' ? resumeCheckpoint.cycleIndex + 1 : resumeCheckpoint.cycleIndex
+      resumePosition = resumeCheckpoint.position
+      currentArgs = undefined
+    }
+
     // Resolve structured output schema from per-invocation options or constructor config
     const structuredOutputSchema = options?.structuredOutputSchema ?? this._structuredOutputSchema
     const structuredOutputTool = structuredOutputSchema ? new StructuredOutputTool(structuredOutputSchema) : undefined
@@ -1496,6 +1559,30 @@ export class Agent implements LocalAgent, InvokableAgent {
               return result
             }
 
+            // afterModel checkpoint: model returned tool use, tools have not run
+            // yet. Skipped when resuming from an afterModel checkpoint: the
+            // assistant tool-use message was not persisted (deferred append), so
+            // this cycle re-invoked the model to regenerate it — now fall through
+            // to run the tools. Cancel wins — the isCancelled branch above returns
+            // before we reach here.
+            if (this._checkpointing) {
+              const priorResumePosition = resumePosition
+              resumePosition = undefined
+              if (priorResumePosition !== 'afterModel') {
+                this._meter.endCycle(cycleStartTime)
+                this._tracer.endAgentLoopSpan(cycleSpan)
+                result = new AgentResult({
+                  stopReason: 'checkpoint',
+                  lastMessage: modelResult.message,
+                  traces: this._tracer.localTraces,
+                  metrics: this._meter.metrics,
+                  invocationState,
+                  checkpoint: new Checkpoint({ position: 'afterModel', cycleIndex }),
+                })
+                return result
+              }
+            }
+
             assistantMessage = modelResult.message
           }
 
@@ -1566,6 +1653,22 @@ export class Agent implements LocalAgent, InvokableAgent {
               structuredOutput,
               metrics: this._meter.metrics,
               invocationState,
+            })
+            return result
+          }
+
+          // afterTools checkpoint: tools finished, next model call pending. Placed
+          // after the endTurn / structured-output returns so it only fires when the
+          // loop would continue. Cancel wins: skip when cancelled and let the next
+          // iteration's cancellation check return `cancelled`.
+          if (this._checkpointing && !this.isCancelled) {
+            result = new AgentResult({
+              stopReason: 'checkpoint',
+              lastMessage: assistantMessage,
+              traces: this._tracer.localTraces,
+              metrics: this._meter.metrics,
+              invocationState,
+              checkpoint: new Checkpoint({ position: 'afterTools', cycleIndex }),
             })
             return result
           }
@@ -1712,6 +1815,35 @@ export class Agent implements LocalAgent, InvokableAgent {
   }
 
   /**
+   * Consumes a `{ checkpointResume: { checkpoint } }` invocation argument,
+   * returning the reconstructed {@link Checkpoint} or `undefined` when the args
+   * are not a checkpoint-resume payload.
+   *
+   * @throws CheckpointError if a checkpointResume block is passed but the agent
+   *   was created with `checkpointing: false`, if the block is missing its
+   *   `checkpoint` key, or if the checkpoint schema version is incompatible.
+   */
+  private _extractCheckpointResume(args: InvokeArgs): Checkpoint | undefined {
+    if (typeof args !== 'object' || args === null || Array.isArray(args) || !('checkpointResume' in args)) {
+      return undefined
+    }
+
+    if (!this._checkpointing) {
+      throw new CheckpointError(
+        'Received a checkpointResume block but the agent was created with checkpointing: false. ' +
+          'Pass checkpointing: true when constructing the Agent.'
+      )
+    }
+
+    const payload = (args as CheckpointResumeContent).checkpointResume
+    if (typeof payload !== 'object' || payload === null || !('checkpoint' in payload)) {
+      throw new CheckpointError('The checkpointResume block is missing its required "checkpoint" key.')
+    }
+
+    return Checkpoint.fromJSON(payload.checkpoint)
+  }
+
+  /**
    * Normalizes agent invocation input into an array of messages to append.
    *
    * @param args - Optional arguments for invoking the model
@@ -1834,7 +1966,7 @@ export class Agent implements LocalAgent, InvokableAgent {
       }
 
       try {
-        const result = yield* this._invokeModelWithMiddleware(invocationState, toolChoice)
+        const result = yield* this._invokeModelWithMiddleware(invocationState, toolChoice, projectedInputTokens)
 
         // Accumulate token usage and model latency metrics
         this._meter.updateCycle(result.metadata)
@@ -1917,7 +2049,8 @@ export class Agent implements LocalAgent, InvokableAgent {
    */
   private async *_invokeModelWithMiddleware(
     invocationState: InvocationState,
-    toolChoice?: ToolChoice
+    toolChoice?: ToolChoice,
+    projectedInputTokens?: number
   ): AsyncGenerator<AgentStreamEvent, StreamAggregatedResult, undefined> {
     const context: InvokeModelContext = {
       agent: this,
@@ -1926,6 +2059,7 @@ export class Agent implements LocalAgent, InvokableAgent {
       toolSpecs: deepCopy(this._toolRegistry.list().map((tool) => tool.toolSpec)) as unknown as ToolSpec[],
       ...(toolChoice !== undefined && { toolChoice: deepCopy(toolChoice) as unknown as ToolChoice }),
       invocationState,
+      ...(projectedInputTokens !== undefined && { projectedInputTokens }),
     }
 
     // Snapshot model state before middleware runs so concurrent mutations don't leak in.
@@ -2626,6 +2760,8 @@ export class Agent implements LocalAgent, InvokableAgent {
         this.messages[lastIndex] = new Message({
           role: 'user',
           content: redactedContent,
+          // Redaction rewrites content but it's the same logical message, so keep its tracking id.
+          trackingId: lastMessage.trackingId,
         })
       } else if (lastMessage) {
         // Unexpected state: redaction requested but last message is not from user
