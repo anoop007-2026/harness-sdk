@@ -47,12 +47,14 @@ except ImportError:
 async def initialize_session(session: ClientSession) -> tuple[str | None, ServerCapabilities | None]:
     """Negotiate the connection on an entered session, on either `mcp` major line.
 
-    The 2026-07-28 spec replaced the mandatory `initialize` handshake with a
-    stateless `server/discover` probe (SEP-2575). `negotiate_auto` is the
-    official 2.x client's connect-time policy: it probes `server/discover`
-    first and falls back to the legacy handshake for pre-2026 servers, so
-    either server era works. It lives in a private module, so the forced-2.x
-    CI job is what catches a relocation.
+    The 2026-07-28 spec (SEP-2575) removed the `initialize` handshake and
+    moved negotiation into a per-request `_meta` envelope that the 2.x client
+    stamps itself. `server/discover` is the optional up-front probe for the
+    server's supported versions and capabilities. `negotiate_auto` is the
+    official 2.x client's connect-time policy over it: it probes
+    `server/discover` first and falls back to the legacy handshake for
+    pre-2026 servers, so either server era works. It lives in a private
+    module, so the forced-2.x CI job is what catches a relocation.
 
     Args:
         session: An entered `ClientSession` that has not yet negotiated.
@@ -67,7 +69,7 @@ async def initialize_session(session: ClientSession) -> tuple[str | None, Server
         return session.instructions, session.server_capabilities  # type: ignore[attr-defined]
 
     init_result = await session.initialize()
-    return init_result.instructions, session.get_server_capabilities()
+    return init_result.instructions, session.get_server_capabilities()  # type: ignore[attr-defined]
 
 
 def streamable_http_transport(

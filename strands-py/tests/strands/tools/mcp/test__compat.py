@@ -113,6 +113,7 @@ async def test_initialize_session_v2_negotiates_and_reads_session_properties(mon
     instructions, capabilities = await initialize_session(session)
 
     negotiate_auto.assert_awaited_once_with(session)
+    session.initialize.assert_not_called()
     assert instructions == "use the tools"
     assert capabilities is server_capabilities
 
