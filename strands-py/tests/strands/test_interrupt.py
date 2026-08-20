@@ -1,6 +1,6 @@
 import pytest
 
-from strands.interrupt import _AGENT_STREAM_INTERRUPT_ID_PREFIX, Interrupt, _InterruptState
+from strands.interrupt import _AGENT_STREAM_INTERRUPT_ID_PREFIX, Interrupt, PendingToolExecution, _InterruptState
 
 
 @pytest.fixture
@@ -32,7 +32,14 @@ def test_interrupt_state_activate():
 
 
 def test_interrupt_state_deactivate():
-    interrupt_state = _InterruptState(context={"test": "context"}, activated=True)
+    interrupt_state = _InterruptState(
+        context={"test": "context"},
+        activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[],
+        ),
+    )
 
     interrupt_state.deactivate()
 
@@ -41,6 +48,7 @@ def test_interrupt_state_deactivate():
     tru_context = interrupt_state.context
     exp_context = {}
     assert tru_context == exp_context
+    assert interrupt_state.pending_tool_execution is None
 
 
 def test_interrupt_state_to_dict():
@@ -48,6 +56,10 @@ def test_interrupt_state_to_dict():
         interrupts={"test_id": Interrupt(id="test_id", name="test_name", reason="test reason")},
         context={"test": "context"},
         activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[{"toolUseId": "tool-1", "status": "success", "content": []}],
+        ),
     )
 
     tru_data = interrupt_state.to_dict()
@@ -55,6 +67,10 @@ def test_interrupt_state_to_dict():
         "interrupts": {"test_id": {"id": "test_id", "name": "test_name", "reason": "test reason", "response": None}},
         "context": {"test": "context"},
         "activated": True,
+        "pending_tool_execution": {
+            "tool_use_message": {"role": "assistant", "content": []},
+            "tool_results": [{"toolUseId": "tool-1", "status": "success", "content": []}],
+        },
     }
     assert tru_data == exp_data
 
@@ -62,17 +78,54 @@ def test_interrupt_state_to_dict():
 def test_interrupt_state_from_dict():
     data = {
         "interrupts": {"test_id": {"id": "test_id", "name": "test_name", "reason": "test reason", "response": None}},
-        "context": {"test": "context"},
+        "context": {"test": "context", "tool_results": ["unrelated"]},
         "activated": True,
+        "pending_tool_execution": {
+            "tool_use_message": {"role": "assistant", "content": []},
+            "tool_results": [{"toolUseId": "tool-1", "status": "success", "content": []}],
+        },
     }
 
     tru_state = _InterruptState.from_dict(data)
     exp_state = _InterruptState(
         interrupts={"test_id": Interrupt(id="test_id", name="test_name", reason="test reason")},
-        context={"test": "context"},
+        context={"test": "context", "tool_results": ["unrelated"]},
         activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[{"toolUseId": "tool-1", "status": "success", "content": []}],
+        ),
     )
     assert tru_state == exp_state
+
+
+def test_interrupt_state_from_dict_migrates_legacy_tool_context():
+    prompt = [{"interruptResponse": {"interruptId": "test_id", "response": "approved"}}]
+    data = {
+        "interrupts": {},
+        "context": {
+            "responses": prompt,
+            "tool_use_message": {"role": "assistant", "content": []},
+            "tool_results": [{"toolUseId": "tool-1", "status": "success", "content": []}],
+        },
+        "activated": True,
+    }
+
+    tru_state = _InterruptState.from_dict(data)
+    exp_state = _InterruptState(
+        context={"responses": prompt},
+        activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[{"toolUseId": "tool-1", "status": "success", "content": []}],
+        ),
+    )
+    assert tru_state == exp_state
+    assert data["context"] == {
+        "responses": prompt,
+        "tool_use_message": {"role": "assistant", "content": []},
+        "tool_results": [{"toolUseId": "tool-1", "status": "success", "content": []}],
+    }
 
 
 def test_interrupt_state_resume():
@@ -204,8 +257,12 @@ def test_interrupt_state_end_tool_cycle():
             unanswered_gate.id: unanswered_gate,
             tool_interrupt.id: tool_interrupt,
         },
-        context={"tool_use_message": {"role": "assistant"}, "tool_results": []},
+        context={"responses": []},
         activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[],
+        ),
     )
 
     interrupt_state.end_tool_cycle()
@@ -215,16 +272,21 @@ def test_interrupt_state_end_tool_cycle():
     assert tru_interrupts == exp_interrupts
     assert interrupt_state.context == {}
     assert not interrupt_state.activated
+    assert interrupt_state.pending_tool_execution is None
 
 
 def test_interrupt_state_end_interrupt_cycle():
-    """Agent-stream interrupts are dropped; tool interrupts and context are untouched."""
+    """Agent-stream interrupts are dropped; tool execution state and context are untouched."""
     answered_gate = Interrupt(id=f"{_AGENT_STREAM_INTERRUPT_ID_PREFIX}answered", name="gate", response="approved")
     tool_interrupt = Interrupt(id="v1:tool_call:t1:abc", name="tool_gate")
     interrupt_state = _InterruptState(
         interrupts={answered_gate.id: answered_gate, tool_interrupt.id: tool_interrupt},
-        context={"tool_use_message": {"role": "assistant"}},
+        context={"responses": []},
         activated=True,
+        pending_tool_execution=PendingToolExecution(
+            tool_use_message={"role": "assistant", "content": []},
+            tool_results=[],
+        ),
     )
 
     interrupt_state.end_interrupt_cycle()
@@ -232,8 +294,12 @@ def test_interrupt_state_end_interrupt_cycle():
     tru_interrupts = interrupt_state.interrupts
     exp_interrupts = {tool_interrupt.id: tool_interrupt}
     assert tru_interrupts == exp_interrupts
-    assert interrupt_state.context == {"tool_use_message": {"role": "assistant"}}
+    assert interrupt_state.context == {"responses": []}
     assert interrupt_state.activated
+    assert interrupt_state.pending_tool_execution == PendingToolExecution(
+        tool_use_message={"role": "assistant", "content": []},
+        tool_results=[],
+    )
 
 
 def test_interrupt_state_end_interrupt_cycle_nothing_to_release():
