@@ -6,8 +6,9 @@
 
 import { logger } from '../../../logging/logger.js'
 import { MessageAddedEvent } from '../../../hooks/events.js'
-import { Message, TextBlock, ToolResultBlock, ToolUseBlock } from '../../../types/messages.js'
-import type { ContentBlock } from '../../../types/messages.js'
+import { Message, TextBlock, JsonBlock, ToolResultBlock, ToolUseBlock } from '../../../types/messages.js'
+import type { ContentBlock, ToolResultContent } from '../../../types/messages.js'
+import { ImageBlock, VideoBlock, DocumentBlock } from '../../../types/media.js'
 import type { LocalAgent } from '../../../types/agent.js'
 import type { ContextStrategy, ContextState } from '../../types.js'
 import type { Stash } from '../../stash.js'
@@ -466,24 +467,60 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
   /** Persist the original tool result content to L1 stash before replacing. */
   private async _stashBlock(block: ToolResultBlock): Promise<string | undefined> {
     if (!this._stash) return undefined
-    const text = this._extractBlockText(block)
-    if (!text) return undefined
+
+    const content = block.content
+    if (content.length === 0) return undefined
+
     try {
-      return await this._stash.store(block.toolUseId, 0, new TextEncoder().encode(text), 'text/plain')
+      const { bytes, contentType } = this._serializeBlockContent(content)
+      if (!bytes) return undefined
+      return await this._stash.store(block.toolUseId, 0, bytes, contentType)
     } catch (error) {
       logger.warn(`toolUseId=<${block.toolUseId}>, error=<${error}> | failed to stash content, continuing without`)
       return undefined
     }
   }
 
-  private _extractBlockText(block: ToolResultBlock): string | undefined {
+  private _serializeBlockContent(content: ToolResultContent[]): { bytes: Uint8Array | undefined; contentType: string } {
+    if (content.length === 1) {
+      const block = content[0]!
+      return this._serializeSingleBlock(block)
+    }
+
     const parts: string[] = []
-    for (const item of block.content) {
-      if (item instanceof TextBlock) {
-        parts.push(item.text)
+    for (const block of content) {
+      if (block instanceof TextBlock) {
+        parts.push(block.text)
+      } else if (block instanceof JsonBlock) {
+        parts.push(JSON.stringify(block.json, null, 2))
       }
     }
-    return parts.length > 0 ? parts.join('\n') : undefined
+    if (parts.length === 0) return { bytes: undefined, contentType: 'application/octet-stream' }
+    return { bytes: new TextEncoder().encode(parts.join('\n')), contentType: 'text/plain' }
+  }
+
+  private _serializeSingleBlock(block: ToolResultContent): { bytes: Uint8Array | undefined; contentType: string } {
+    if (block instanceof TextBlock) {
+      return { bytes: new TextEncoder().encode(block.text), contentType: 'text/plain' }
+    }
+    if (block instanceof JsonBlock) {
+      return { bytes: new TextEncoder().encode(JSON.stringify(block.json, null, 2)), contentType: 'application/json' }
+    }
+    if (block instanceof ImageBlock && block.source.type === 'imageSourceBytes') {
+      return { bytes: block.source.bytes, contentType: `image/${block.format}` }
+    }
+    if (block instanceof VideoBlock && block.source.type === 'videoSourceBytes') {
+      return { bytes: block.source.bytes, contentType: `video/${block.format}` }
+    }
+    if (block instanceof DocumentBlock) {
+      if (block.source.type === 'documentSourceBytes') {
+        return { bytes: block.source.bytes, contentType: `application/${block.format}` }
+      }
+      if (block.source.type === 'documentSourceText') {
+        return { bytes: new TextEncoder().encode(block.source.text), contentType: 'text/plain' }
+      }
+    }
+    return { bytes: undefined, contentType: 'application/octet-stream' }
   }
 
   /** Transform a block. Return the replacement, or null to skip. */

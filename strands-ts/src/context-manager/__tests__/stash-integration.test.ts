@@ -4,6 +4,7 @@ import { Stash } from '../stash.js'
 import { RETRIEVAL_TOOL_NAME } from '../retrieval-tool.js'
 import { InMemoryStorage } from '../../storage/in-memory-storage.js'
 import { Message, TextBlock, ToolResultBlock, ToolUseBlock } from '../../types/messages.js'
+import { ImageBlock } from '../../types/media.js'
 import { createMockAgent } from '../../__fixtures__/agent-helpers.js'
 import type { ContextState } from '../types.js'
 
@@ -136,6 +137,66 @@ describe('Offload strategies with stash', () => {
       const block = messages[0]!.content[0] as ToolResultBlock
       const text = (block.content[0] as TextBlock).text
       expect(text).toContain('[Dropped] ref:')
+    })
+  })
+
+  describe('binary content stashing', () => {
+    it('stashes image content from tool results', async () => {
+      const stash = new Stash(new InMemoryStorage())
+      const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      const messages = [
+        new Message({
+          role: 'user',
+          content: [
+            new ToolResultBlock({
+              toolUseId: 'tool-img',
+              status: 'success',
+              content: [new ImageBlock({ format: 'png', source: { bytes: imageBytes } })],
+            }),
+          ],
+        }),
+      ]
+      const strategy = Offload.drop('toolResults')
+      const context = makeContext(messages, stash)
+
+      const acted = await strategy.apply(context)
+
+      expect(acted).toBe(true)
+      const keys = await stash.list()
+      expect(keys.length).toBe(1)
+
+      const retrieved = await stash.retrieve(keys[0]!)
+      expect(retrieved!.contentType).toBe('image/png')
+      expect(retrieved!.content).toEqual(imageBytes)
+    })
+
+    it('stashes text blocks when mixed with binary content', async () => {
+      const stash = new Stash(new InMemoryStorage())
+      const messages = [
+        new Message({
+          role: 'user',
+          content: [
+            new ToolResultBlock({
+              toolUseId: 'tool-mixed',
+              status: 'success',
+              content: [
+                new TextBlock('description of image'),
+                new ImageBlock({ format: 'jpeg', source: { bytes: new Uint8Array([0xff, 0xd8]) } }),
+              ],
+            }),
+          ],
+        }),
+      ]
+      const strategy = Offload.drop('toolResults')
+      const context = makeContext(messages, stash)
+
+      await strategy.apply(context)
+
+      const keys = await stash.list()
+      expect(keys.length).toBe(1)
+      const retrieved = await stash.retrieve(keys[0]!)
+      expect(retrieved!.contentType).toBe('text/plain')
+      expect(new TextDecoder().decode(retrieved!.content)).toBe('description of image')
     })
   })
 

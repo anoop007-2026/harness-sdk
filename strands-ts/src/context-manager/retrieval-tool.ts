@@ -9,7 +9,10 @@
 import { z } from 'zod'
 import { tool } from '../tools/tool-factory.js'
 import { isSearchableContent, searchContent } from '../vended-plugins/context-offloader/search.js'
+import { ImageBlock, VideoBlock, DocumentBlock } from '../types/media.js'
+import type { ImageFormat, VideoFormat, DocumentFormat } from '../types/media.js'
 import type { Tool } from '../tools/tool.js'
+import type { JSONValue } from '../types/json.js'
 import type { Stash } from './stash.js'
 
 export const RETRIEVAL_TOOL_NAME = 'retrieve_context'
@@ -65,10 +68,7 @@ export function createRetrievalTool(stash: Stash, maxResultTokens?: number): Too
       }
 
       if (!input.pattern && !input.line_range && input.context_lines === undefined) {
-        if (result.contentType.startsWith('text/') || result.contentType === 'application/json') {
-          return new TextDecoder().decode(result.content)
-        }
-        return `[Binary content: ${result.contentType}, ${result.content.length.toLocaleString()} bytes]`
+        return decodeStoredContent(result.content, result.contentType, input.reference)
       }
 
       if (!isSearchableContent(result.contentType)) {
@@ -86,4 +86,35 @@ export function createRetrievalTool(stash: Stash, maxResultTokens?: number): Too
       )
     },
   })
+}
+
+function decodeStoredContent(content: Uint8Array, contentType: string, reference: string): JSONValue {
+  if (contentType.startsWith('text/')) {
+    return new TextDecoder().decode(content)
+  }
+  if (contentType === 'application/json') {
+    const text = new TextDecoder().decode(content)
+    try {
+      return JSON.parse(text) as JSONValue
+    } catch {
+      return text
+    }
+  }
+  if (contentType.startsWith('image/')) {
+    const format = contentType.split('/').pop()!
+    return new ImageBlock({ format: format as ImageFormat, source: { bytes: content } }) as unknown as JSONValue
+  }
+  if (contentType.startsWith('video/')) {
+    const format = contentType.split('/').pop()!
+    return new VideoBlock({ format: format as VideoFormat, source: { bytes: content } }) as unknown as JSONValue
+  }
+  if (contentType.startsWith('application/')) {
+    const format = contentType.split('/').pop()!
+    return new DocumentBlock({
+      format: format as DocumentFormat,
+      name: reference,
+      source: { bytes: content },
+    }) as unknown as JSONValue
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(content)
 }
