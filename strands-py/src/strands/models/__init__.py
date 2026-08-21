@@ -10,7 +10,9 @@ from .bedrock import BedrockModel
 from .model import BaseModelConfig, CacheConfig, CacheToolsConfig, Model
 from .routing import (
     CandidateInput,
+    CandidateMetadata,
     FallbackStrategy,
+    InputComplexityStrategy,
     ModelRouter,
     RoutingAttempt,
     RoutingCandidate,
@@ -27,7 +29,9 @@ __all__ = [
     "CacheConfig",
     "CacheToolsConfig",
     "CandidateInput",
+    "CandidateMetadata",
     "FallbackStrategy",
+    "InputComplexityStrategy",
     "Model",
     "ModelRouter",
     "RoutingAttempt",

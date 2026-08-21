@@ -51,7 +51,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from ..._middleware.stages import InvokeModelStage
 from ...hooks.events import AfterInvocationEvent, AfterModelCallEvent, BeforeInvocationEvent
@@ -69,18 +69,57 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+ModelModality: TypeAlias = Literal["text", "image", "audio", "video", "document"]
+
+
+@dataclass(frozen=True)
+class CandidateMetadata:
+    """Typed facts available to routing strategies.
+
+    Every field is optional. ``None`` means unknown, while ``False`` explicitly means a feature is unsupported.
+    Classifier-based strategies may send provided values to the classifier provider. Do not include secrets.
+
+    Attributes:
+        provider: Provider identifier.
+        model_id: Provider-specific model identifier.
+        input_modalities: Exhaustive supported input modalities. Valid values are ``text``, ``image``, ``audio``,
+            ``video``, and ``document``; an omitted modality is unsupported when this tuple is provided.
+        output_modalities: Exhaustive supported output modalities using the same vocabulary as ``input_modalities``.
+        context_window_limit: Maximum supported context-window size in tokens.
+        max_output_tokens: Maximum supported output size in tokens.
+        supports_tool_use: Whether the model supports tool use.
+        supports_parallel_tool_use: Whether the model supports parallel tool use.
+        supports_structured_output: Whether the model supports structured output.
+        supports_reasoning: Whether the model supports reasoning features.
+        supports_system_prompt: Whether the model supports system prompts.
+    """
+
+    provider: str | None = None
+    model_id: str | None = None
+    input_modalities: tuple[ModelModality, ...] | None = None
+    output_modalities: tuple[ModelModality, ...] | None = None
+    context_window_limit: int | None = None
+    max_output_tokens: int | None = None
+    supports_tool_use: bool | None = None
+    supports_parallel_tool_use: bool | None = None
+    supports_structured_output: bool | None = None
+    supports_reasoning: bool | None = None
+    supports_system_prompt: bool | None = None
+
 
 @dataclass(frozen=True)
 class RoutingCandidate:
-    """A routing candidate: a model with an optional name and description.
+    """A model or model group with optional classifier-facing evidence.
 
-    ``model`` may be a nested ``ModelRouter``, which contributes one candidate: its strategy picks
-    from its own candidates, and the group performs no internal failover.
+    ``model`` may be a nested ``ModelRouter``, which contributes one opaque candidate. Its strategy selects from its
+    own candidates, and the group performs no internal failover. Candidate metadata may cross the classifier model's
+    provider boundary and must not contain secrets.
     """
 
     model: Model | ModelRouter
     name: str | None = None
     description: str | None = None
+    metadata: CandidateMetadata | None = field(default=None, kw_only=True)
 
 
 _ROUTING_KEY_PREFIX = "strands:model_routing"
@@ -119,9 +158,9 @@ class ModelRouter(Plugin):
 
         Args:
             models: The models to route among, as a sequence. Each is a ``Model``, a nested
-                ``ModelRouter``, or a ``RoutingCandidate`` wrapping one with a name and description.
-                The first is the router's default, used when a strategy declines, and each is
-                normalized into the ``RoutingCandidate`` a strategy chooses from.
+                ``ModelRouter``, or a ``RoutingCandidate`` wrapping one with a name, description, and typed metadata.
+                The first is the router's default, used when a strategy declines, and each is normalized into the
+                ``RoutingCandidate`` a strategy chooses from.
             strategy: Chooses the candidate for each model call, and is asked again after a failed
                 call. Defaults to ``FallbackStrategy``, which prefers the candidate with the fewest
                 recorded failures and breaks ties by declaration order, so an invocation with no
@@ -220,18 +259,25 @@ class ModelRouter(Plugin):
         """
         candidate = await self._ask(context)
         if candidate is None:
+            candidate = self._candidates[0]
+            model = self.default_model
             logger.info(
-                "strategy=<%s> | strategy declined the opening choice, using the default model",
+                "strategy=<%s>, candidate=<%s>, model=<%s> | strategy declined the opening choice, using the "
+                "default model",
                 self._strategy_name,
+                _candidate_label(candidate),
+                _model_label(model),
             )
-            return self._candidates[0], self.default_model
+            return candidate, model
 
+        model = await self._resolve(candidate, context)
         logger.info(
-            "strategy=<%s>, candidate=<%s> | candidate selected",
+            "strategy=<%s>, candidate=<%s>, model=<%s> | candidate selected",
             self._strategy_name,
             _candidate_label(candidate),
+            _model_label(model),
         )
-        return candidate, await self._resolve(candidate, context)
+        return candidate, model
 
     # ---- Resolving a candidate to a model ----
 
@@ -432,21 +478,26 @@ CandidateInput: TypeAlias = Model | ModelRouter | RoutingCandidate
 # ---- Module helpers ----
 
 
-def _candidate_label(candidate: RoutingCandidate) -> str:
-    """Return the candidate's name, or its provider and model id when it has none."""
-    if candidate.name:
-        return candidate.name
-    provider = type(candidate.model).__name__
+def _model_label(model: Model) -> str:
+    """Return a model's provider and model id without risking the routed call."""
+    provider = type(model).__name__
     try:
-        config = candidate.model.get_config() if isinstance(candidate.model, Model) else None
+        config = model.get_config()
     except Exception:
-        # Labels are built eagerly, as log arguments and by the construction guards, so one must never
-        # fail a routed call or mask a construction error.
+        # Labels are built eagerly as log arguments, so one must never fail a routed call or mask
+        # a construction error.
         return provider
     model_id = (
         config.get("model_id") if isinstance(config, dict) else getattr(config, "model_id", None) if config else None
     )
     return f"{provider}/{model_id}" if model_id else provider
+
+
+def _candidate_label(candidate: RoutingCandidate) -> str:
+    """Return the candidate's name, or its provider and model id when it has none."""
+    if candidate.name:
+        return candidate.name
+    return _model_label(candidate.model) if isinstance(candidate.model, Model) else type(candidate.model).__name__
 
 
 def _get_routing_state(invocation_state: Mapping[str, Any], key: str) -> _RoutingState | None:
