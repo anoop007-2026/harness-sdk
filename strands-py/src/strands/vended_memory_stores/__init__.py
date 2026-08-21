@@ -9,6 +9,7 @@ from typing import Any
 
 __all__ = [
     "BedrockKnowledgeBaseStore",
+    "FileMemoryStore",
     "TestMemoryStore",
 ]
 
@@ -22,6 +23,10 @@ def __getattr__(name: str) -> Any:
         from .bedrock_knowledge_base import BedrockKnowledgeBaseStore
 
         return BedrockKnowledgeBaseStore
+    if name == "FileMemoryStore":
+        from .file_memory_store import FileMemoryStore
+
+        return FileMemoryStore
     if name == "TestMemoryStore":
         from .test_memory_store import TestMemoryStore
 

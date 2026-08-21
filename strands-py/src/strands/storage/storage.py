@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import re
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 from typing_extensions import TypeVar
@@ -18,6 +19,23 @@ _NAMESPACED: object = object()
 SDK constructs use this to detect whether the caller already scoped the storage,
 so the default auto-prefix can be skipped.
 """
+
+
+@dataclass
+class StorageSearchResult:
+    """A single result from a storage search call.
+
+    Attributes:
+        key: Storage key of the matched item.
+        score: Relevance score; higher values indicate greater relevance.
+            Backends using distance-based scoring (e.g. vector distance) must
+            invert to similarity before returning results.
+        data: Stored bytes, present only when the backend includes them.
+    """
+
+    key: str
+    score: float
+    data: bytes | None = field(default=None, repr=False)
 
 
 def _normalize_key(key: str) -> str:
@@ -177,6 +195,12 @@ class _NamespacedStorage:
         keys = await self._storage.list(f"{self._prefix}{query}")
         return [key[len(self._prefix) :] for key in keys]
 
+    async def search(self, query: str) -> builtins.list[StorageSearchResult]:
+        """Search within this namespace by keyword overlap."""
+        from .search.keyword import KeywordSearchStrategy
+
+        return await KeywordSearchStrategy().search(self, query)
+
     def namespace(self, prefix: str) -> _NamespacedStorage:
         """Return a further-scoped view by nesting prefixes."""
         return _NamespacedStorage(self._storage, f"{self._prefix}{prefix}")
@@ -188,3 +212,25 @@ class _NamespacedStorage:
             return self
         bound = inner.for_sandbox(sandbox)
         return _NamespacedStorage(bound, self._prefix.rstrip("/"))
+
+
+def resolve_namespace(storage: Storage, prefix: str) -> Storage:
+    """Return a namespaced view unless the storage is already namespaced.
+
+    If already marked with the internal ``_NAMESPACED`` sentinel, return as-is;
+    otherwise delegate to the storage's own ``namespace()`` method or wrap with
+    ``_NamespacedStorage``.
+
+    Args:
+        storage: The storage to scope.
+        prefix: Prefix to apply.
+
+    Returns:
+        A namespaced Storage view (or the original if already namespaced).
+    """
+    if getattr(storage, "_namespaced", None) is _NAMESPACED:
+        return storage
+    if hasattr(storage, "namespace"):
+        result: Storage = storage.namespace(prefix)
+        return result
+    return _NamespacedStorage(storage, prefix)
