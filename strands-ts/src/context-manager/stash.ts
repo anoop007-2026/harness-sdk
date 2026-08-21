@@ -38,9 +38,11 @@ function unframeContent(frame: Uint8Array): { content: Uint8Array; contentType: 
  */
 export class Stash {
   private readonly _storage: Storage
+  private readonly _sessionId: string
   private _counter = 0
 
   constructor(storage: Storage) {
+    this._sessionId = Math.random().toString(36).slice(2, 8)
     if (NAMESPACED in storage) {
       this._storage = storage
     } else if (storage.namespace) {
@@ -61,7 +63,7 @@ export class Stash {
    */
   async store(toolUseId: string, blockIndex: number, content: Uint8Array, contentType: string): Promise<string> {
     this._counter++
-    const key = `${this._counter}_${toolUseId}_${blockIndex}`
+    const key = `${this._sessionId}_${this._counter}_${toolUseId}_${blockIndex}`
     const framed = frameContent(content, contentType)
     await this._storage.write(key, framed)
     return key
