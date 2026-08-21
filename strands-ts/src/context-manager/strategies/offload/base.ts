@@ -6,10 +6,13 @@
 
 import { logger } from '../../../logging/logger.js'
 import { MessageAddedEvent } from '../../../hooks/events.js'
-import { Message, TextBlock, ToolResultBlock, ToolUseBlock } from '../../../types/messages.js'
-import type { ContentBlock } from '../../../types/messages.js'
+import { Message, TextBlock, JsonBlock, ToolResultBlock, ToolUseBlock } from '../../../types/messages.js'
+import type { ContentBlock, ToolResultContent } from '../../../types/messages.js'
+import { ImageBlock, VideoBlock, DocumentBlock } from '../../../types/media.js'
 import type { LocalAgent } from '../../../types/agent.js'
 import type { ContextStrategy, ContextState } from '../../types.js'
+import type { Stash } from '../../stash.js'
+import { RETRIEVAL_TOOL_NAME } from '../../retrieval-tool.js'
 
 /**
  * Target for offload operations. This union is intentionally extensible — new
@@ -276,6 +279,7 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
   protected readonly _removalRatio: number = 0.3
   protected readonly _includeFilter: Set<string> | undefined
   protected readonly _excludeFilter: Set<string> | undefined
+  protected _stash: Stash | undefined
 
   constructor(target?: OffloadTarget, conditions?: OffloadConditions) {
     if (Array.isArray(target) && target.length === 0) {
@@ -297,7 +301,8 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
     return this._utilizationThreshold !== undefined
   }
 
-  init(agent: LocalAgent): void {
+  init(agent: LocalAgent, stash?: Stash): void {
+    this._stash = stash
     if (this._isMessageLevel) return
     if (this._preserveRecent > 0) return
     agent.addHook(MessageAddedEvent, async (event) => {
@@ -308,6 +313,7 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
   }
 
   async apply(context: ContextState): Promise<boolean> {
+    if (context.stash) this._stash = context.stash
     if (this._isMessageLevel) {
       if (context.utilization < this._utilizationThreshold!) return false
       return this._applyPerMessage(context)
@@ -375,6 +381,7 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
   protected _blockMatchesTarget(block: ContentBlock, message: Message, toolNameMap: Map<string, string>): boolean {
     if (block instanceof TextBlock) return targetMatchesMessage(this._target, message)
     if (block instanceof ToolResultBlock) {
+      if (this._stash && toolNameMap.get(block.toolUseId) === RETRIEVAL_TOOL_NAME) return false
       return (
         this._target === undefined ||
         toolMatchesTarget(block, this._target, toolNameMap, this._includeFilter, this._excludeFilter)
@@ -399,10 +406,15 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
       const tokens = await agent.model.countTokens([new Message({ role: message.role, content: [block] })])
       if (tokens <= effectiveThreshold) continue
 
-      const replacement = await this._replaceBlock(block as TextBlock | ToolResultBlock, tokens, message, agent)
+      const stashRef = block instanceof ToolResultBlock ? await this._stashBlock(block) : undefined
+      const replacement = await this._replaceBlock(
+        block as TextBlock | ToolResultBlock,
+        tokens,
+        message,
+        agent,
+        stashRef
+      )
       if (replacement && replacement !== block) {
-        // Intentional in-place mutation: per-block replacement shrinks existing message content
-        // rather than constructing a new Message (unlike message-level removal which uses new objects).
         ;(message.content as unknown[])[blockIndex] = replacement
         acted = true
       }
@@ -452,12 +464,72 @@ export abstract class BaseOffloadStrategy implements ContextStrategy {
     return eligible
   }
 
+  /** Persist the original tool result content to L1 stash before replacing. */
+  private async _stashBlock(block: ToolResultBlock): Promise<string | undefined> {
+    if (!this._stash) return undefined
+
+    const content = block.content
+    if (content.length === 0) return undefined
+
+    try {
+      const { bytes, contentType } = this._serializeBlockContent(content)
+      if (!bytes) return undefined
+      return await this._stash.store(block.toolUseId, 0, bytes, contentType)
+    } catch (error) {
+      logger.warn(`toolUseId=<${block.toolUseId}>, error=<${error}> | failed to stash content, continuing without`)
+      return undefined
+    }
+  }
+
+  private _serializeBlockContent(content: ToolResultContent[]): { bytes: Uint8Array | undefined; contentType: string } {
+    if (content.length === 1) {
+      const block = content[0]!
+      return this._serializeSingleBlock(block)
+    }
+
+    const parts: string[] = []
+    for (const block of content) {
+      if (block instanceof TextBlock) {
+        parts.push(block.text)
+      } else if (block instanceof JsonBlock) {
+        parts.push(JSON.stringify(block.json, null, 2))
+      }
+    }
+    if (parts.length === 0) return { bytes: undefined, contentType: 'application/octet-stream' }
+    return { bytes: new TextEncoder().encode(parts.join('\n')), contentType: 'text/plain' }
+  }
+
+  private _serializeSingleBlock(block: ToolResultContent): { bytes: Uint8Array | undefined; contentType: string } {
+    if (block instanceof TextBlock) {
+      return { bytes: new TextEncoder().encode(block.text), contentType: 'text/plain' }
+    }
+    if (block instanceof JsonBlock) {
+      return { bytes: new TextEncoder().encode(JSON.stringify(block.json, null, 2)), contentType: 'application/json' }
+    }
+    if (block instanceof ImageBlock && block.source.type === 'imageSourceBytes') {
+      return { bytes: block.source.bytes, contentType: `image/${block.format}` }
+    }
+    if (block instanceof VideoBlock && block.source.type === 'videoSourceBytes') {
+      return { bytes: block.source.bytes, contentType: `video/${block.format}` }
+    }
+    if (block instanceof DocumentBlock) {
+      if (block.source.type === 'documentSourceBytes') {
+        return { bytes: block.source.bytes, contentType: `application/${block.format}` }
+      }
+      if (block.source.type === 'documentSourceText') {
+        return { bytes: new TextEncoder().encode(block.source.text), contentType: 'text/plain' }
+      }
+    }
+    return { bytes: undefined, contentType: 'application/octet-stream' }
+  }
+
   /** Transform a block. Return the replacement, or null to skip. */
   protected abstract _replaceBlock(
     block: TextBlock | ToolResultBlock,
     tokens: number,
     message: Message,
-    agent: LocalAgent
+    agent: LocalAgent,
+    stashRef?: string
   ): Promise<ContentBlock | null>
 }
 
@@ -480,7 +552,7 @@ export class EmergencyTruncateStrategy extends BaseOffloadStrategy {
     super('*')
   }
 
-  override init(): void {
+  override init(_agent: LocalAgent, _stash?: Stash): void {
     // No eager hooks — this only fires on overflow
   }
 
