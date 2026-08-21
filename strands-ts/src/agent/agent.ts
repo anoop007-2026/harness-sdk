@@ -1571,6 +1571,9 @@ export class Agent implements LocalAgent, InvokableAgent {
           messages: this.messages,
         })
 
+        let cycleError: Error | undefined
+        let shouldReturnCycleResult = false
+        let cycleResultData: ConstructorParameters<typeof AgentResult>[0] | undefined
         try {
           // Normalize input and append user messages on first invocation only
           if (currentArgs !== undefined) {
@@ -1606,9 +1609,6 @@ export class Agent implements LocalAgent, InvokableAgent {
                 )
               }
 
-              this._meter.endCycle(cycleStartTime)
-              this._tracer.endAgentLoopSpan(cycleSpan)
-
               // Schema set, model ignored the tool — drop the response and force the tool next cycle.
               // Appending the plain-text turn here would leave the conversation ending on an
               // assistant message, which providers like Bedrock reject as assistant prefill.
@@ -1622,14 +1622,13 @@ export class Agent implements LocalAgent, InvokableAgent {
 
               // Normal end of turn.
               yield this._appendMessage(modelResult.message, invocationState)
-              result = new AgentResult({
+              cycleResultData = {
                 stopReason: modelResult.stopReason,
                 lastMessage: modelResult.message,
                 traces: this._tracer.localTraces,
-                metrics: this._meter.metrics,
                 invocationState,
-              })
-              return result
+              }
+              shouldReturnCycleResult = true
             }
 
             // Cancel before tool execution: create error results for all pending tools
@@ -1650,17 +1649,13 @@ export class Agent implements LocalAgent, InvokableAgent {
               yield this._appendMessage(modelResult.message, invocationState)
               yield this._appendMessage(toolResultMessage, invocationState)
 
-              this._meter.endCycle(cycleStartTime)
-              this._tracer.endAgentLoopSpan(cycleSpan)
-
-              result = new AgentResult({
+              cycleResultData = {
                 stopReason: 'cancelled',
                 lastMessage: modelResult.message,
                 traces: this._tracer.localTraces,
-                metrics: this._meter.metrics,
                 invocationState,
-              })
-              return result
+              }
+              shouldReturnCycleResult = true
             }
 
             // afterModel checkpoint: model returned tool use, tools have not run
@@ -1669,123 +1664,133 @@ export class Agent implements LocalAgent, InvokableAgent {
             // this cycle re-invoked the model to regenerate it — now fall through
             // to run the tools. Cancel wins — the isCancelled branch above returns
             // before we reach here.
-            if (this._checkpointing) {
+            if (this._checkpointing && !shouldReturnCycleResult) {
               const priorResumePosition = resumePosition
               resumePosition = undefined
               if (priorResumePosition !== 'afterModel') {
-                this._meter.endCycle(cycleStartTime)
-                this._tracer.endAgentLoopSpan(cycleSpan)
-                result = new AgentResult({
+                cycleResultData = {
                   stopReason: 'checkpoint',
                   lastMessage: modelResult.message,
                   traces: this._tracer.localTraces,
-                  metrics: this._meter.metrics,
                   invocationState,
                   checkpoint: new Checkpoint({ position: 'afterModel', cycleIndex }),
-                })
-                return result
+                }
+                shouldReturnCycleResult = true
               }
             }
 
             assistantMessage = modelResult.message
           }
 
-          // Execute tools
-          const toolsResult = yield* this.executeTools(assistantMessage, invocationState, completedToolResults)
+          if (!shouldReturnCycleResult) {
+            // Execute tools
+            const toolsResult = yield* this.executeTools(assistantMessage, invocationState, completedToolResults)
 
-          // When the consumer breaks the stream (e.g. agent.cancel() + break),
-          // yield* returns undefined because the inner generator was closed.
-          if (!toolsResult) {
-            this._meter.endCycle(cycleStartTime)
-            this._tracer.endAgentLoopSpan(cycleSpan)
-            continue
-          }
-          const toolResultMessage = toolsResult.message
+            // When the consumer breaks the stream (e.g. agent.cancel() + break),
+            // yield* returns undefined because the inner generator was closed.
+            if (!toolsResult) {
+              continue
+            }
+            const toolResultMessage = toolsResult.message
 
-          // Tools were skipped (not executed) — preserve pending state so the next resume
-          // can run them.
-          if (this.isCancelled && toolsResult.toolsSkipped && this._interruptState.pendingToolExecution) {
-            this._meter.endCycle(cycleStartTime)
-            this._tracer.endAgentLoopSpan(cycleSpan)
-            continue
-          }
+            // Tools were skipped (not executed) — preserve pending state so the next resume
+            // can run them.
+            if (this.isCancelled && toolsResult.toolsSkipped && this._interruptState.pendingToolExecution) {
+              continue
+            }
 
-          /**
-           * Deferred append: both messages are added AFTER tool execution completes.
-           * This keeps agent.messages in a valid, reinvokable state at all times.
-           * If interrupted during tool execution, messages has no dangling toolUse
-           * without a matching toolResult, so the agent can be reinvoked cleanly.
-           */
-          yield this._appendMessage(assistantMessage, invocationState)
-          yield this._appendMessage(toolResultMessage, invocationState)
+            /**
+             * Deferred append: both messages are added AFTER tool execution completes.
+             * This keeps agent.messages in a valid, reinvokable state at all times.
+             * If interrupted during tool execution, messages has no dangling toolUse
+             * without a matching toolResult, so the agent can be reinvoked cleanly.
+             */
+            yield this._appendMessage(assistantMessage, invocationState)
+            yield this._appendMessage(toolResultMessage, invocationState)
 
-          // Both messages are in history, so any stored pending execution is now stale.
-          this._interruptState.clearPendingToolExecution()
+            // Both messages are in history, so any stored pending execution is now stale.
+            this._interruptState.clearPendingToolExecution()
 
-          // Deactivate interrupt state after successful tool execution so the next
-          // cycle starts with a clean slate (new interrupts can be raised again).
-          if (this._interruptState.activated) {
-            this._interruptState.deactivate()
-          }
+            // Deactivate interrupt state after successful tool execution so the next
+            // cycle starts with a clean slate (new interrupts can be raised again).
+            if (this._interruptState.activated) {
+              this._interruptState.deactivate()
+            }
 
-          this._meter.endCycle(cycleStartTime)
-          this._tracer.endAgentLoopSpan(cycleSpan)
+            // Hook requested halt: exit without calling the model again
+            const { afterToolsEvent } = toolsResult
+            if (afterToolsEvent.endTurn) {
+              const endTurnText =
+                typeof afterToolsEvent.endTurn === 'string'
+                  ? afterToolsEvent.endTurn
+                  : 'Turn ended early by hook after tool execution'
+              const lastMessage = new Message({ role: 'assistant', content: [new TextBlock(endTurnText)] })
+              yield this._appendMessage(lastMessage, invocationState)
 
-          // Hook requested halt: exit without calling the model again
-          const { afterToolsEvent } = toolsResult
-          if (afterToolsEvent.endTurn) {
-            const endTurnText =
-              typeof afterToolsEvent.endTurn === 'string'
-                ? afterToolsEvent.endTurn
-                : 'Turn ended early by hook after tool execution'
-            const lastMessage = new Message({ role: 'assistant', content: [new TextBlock(endTurnText)] })
-            yield this._appendMessage(lastMessage, invocationState)
+              cycleResultData = {
+                stopReason: 'endTurn',
+                lastMessage,
+                traces: this._tracer.localTraces,
+                invocationState,
+              }
+              shouldReturnCycleResult = true
+            }
 
-            result = new AgentResult({
-              stopReason: 'endTurn',
-              lastMessage,
-              traces: this._tracer.localTraces,
-              metrics: this._meter.metrics,
-              invocationState,
-            })
-            return result
-          }
+            if (!shouldReturnCycleResult) {
+              // Structured output captured: exit
+              const structuredOutput = structuredOutputTool
+                ? this._extractStructuredOutput(assistantMessage, toolResultMessage)
+                : undefined
+              if (structuredOutput !== undefined) {
+                cycleResultData = {
+                  stopReason: 'toolUse',
+                  lastMessage: assistantMessage,
+                  traces: this._tracer.localTraces,
+                  structuredOutput,
+                  invocationState,
+                }
+                shouldReturnCycleResult = true
+              }
+            }
 
-          // Structured output captured: exit
-          const structuredOutput = structuredOutputTool
-            ? this._extractStructuredOutput(assistantMessage, toolResultMessage)
-            : undefined
-          if (structuredOutput !== undefined) {
-            result = new AgentResult({
-              stopReason: 'toolUse',
-              lastMessage: assistantMessage,
-              traces: this._tracer.localTraces,
-              structuredOutput,
-              metrics: this._meter.metrics,
-              invocationState,
-            })
-            return result
-          }
-
-          // afterTools checkpoint: tools finished, next model call pending. Placed
-          // after the endTurn / structured-output returns so it only fires when the
-          // loop would continue. Cancel wins: skip when cancelled and let the next
-          // iteration's cancellation check return `cancelled`.
-          if (this._checkpointing && !this.isCancelled) {
-            result = new AgentResult({
-              stopReason: 'checkpoint',
-              lastMessage: assistantMessage,
-              traces: this._tracer.localTraces,
-              metrics: this._meter.metrics,
-              invocationState,
-              checkpoint: new Checkpoint({ position: 'afterTools', cycleIndex }),
-            })
-            return result
+            // afterTools checkpoint: tools finished, next model call pending. Placed
+            // after the endTurn / structured-output returns so it only fires when the
+            // loop would continue. Cancel wins: skip when cancelled and let the next
+            // iteration's cancellation check return `cancelled`.
+            if (this._checkpointing && !this.isCancelled && !shouldReturnCycleResult) {
+              cycleResultData = {
+                stopReason: 'checkpoint',
+                lastMessage: assistantMessage,
+                traces: this._tracer.localTraces,
+                invocationState,
+                checkpoint: new Checkpoint({ position: 'afterTools', cycleIndex }),
+              }
+              shouldReturnCycleResult = true
+            }
           }
         } catch (error) {
-          this._meter.endCycle(cycleStartTime)
-          this._tracer.endAgentLoopSpan(cycleSpan, { error: error as Error })
+          cycleError = error as Error
           throw error
+        } finally {
+          this._meter.endCycle(cycleStartTime)
+          if (cycleResultData) {
+            result = new AgentResult({
+              ...cycleResultData,
+              metrics: this._meter.metrics,
+            })
+          }
+          if (cycleError) {
+            this._tracer.endAgentLoopSpan(cycleSpan, { error: cycleError })
+          } else {
+            this._tracer.endAgentLoopSpan(cycleSpan)
+          }
+        }
+
+        if (shouldReturnCycleResult) {
+          if (!result) {
+            throw new Error('cycle result was marked for return before being constructed')
+          }
+          return result
         }
       }
     } catch (error) {
